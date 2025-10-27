@@ -267,118 +267,199 @@ export async function GET(request: NextRequest) {
     const status = searchParams.get('status') || 'pending';
     const type = searchParams.get('type') || 'pdf';
 
-    // Validate required parameters
-    if (!trxId || !invoiceId || !name || !amount) {
+    // Enhanced validation
+    const validation = validateInvoiceData({ trxId, invoiceId, name, mobile, paymentMethod, amount, status, type });
+    if (!validation.isValid) {
       return NextResponse.json(
-        { error: 'Missing required parameters: trxId, invoiceId, name, amount' },
+        { 
+          error: 'Validation failed', 
+          details: validation.errors,
+          suggestion: 'Please check your parameters and try again'
+        },
         { status: 400 }
       );
     }
 
-    // Validate type
-    if (!['pdf', 'png'].includes(type)) {
-      return NextResponse.json(
-        { error: 'Invalid type. Must be pdf or png' },
-        { status: 400 }
-      );
-    }
-
-    // Validate status
-    if (!['approved', 'pending', 'failed'].includes(status)) {
-      return NextResponse.json(
-        { error: 'Invalid status. Must be approved, pending, or failed' },
-        { status: 400 }
-      );
-    }
-
-    // Validate payment method
-    if (!['bkash', 'nagad', 'upay'].includes(paymentMethod)) {
-      return NextResponse.json(
-        { error: 'Invalid payment method. Must be bkash, nagad, or upay' },
-        { status: 400 }
-      );
-    }
-
-    // Generate HTML content
-    const htmlContent = generateInvoiceHTML({
-      trxId,
-      invoiceId,
-      name,
-      mobile,
-      paymentMethod,
-      amount,
-      status
-    });
-
-    // Launch Puppeteer
-    const browser = await puppeteer.launch({
-      headless: 'new',
-      executablePath: '/usr/bin/google-chrome-stable',
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-accelerated-2d-canvas',
-        '--no-first-run',
-        '--no-zygote',
-        '--single-process',
-        '--disable-gpu',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--disable-backgrounding-occluded-windows',
-        '--disable-features=TranslateUI',
-        '--disable-ipc-flooding-protection'
-      ]
-    }).catch(async (error) => {
-      console.log('Chrome launch failed, trying puppeteer default:', error.message);
-      // Fallback to default puppeteer configuration
-      return await puppeteer.launch({
-        headless: 'new',
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-accelerated-2d-canvas',
-          '--no-first-run',
-          '--no-zygote',
-          '--single-process',
-          '--disable-gpu'
-        ]
+    // Try PDF/PNG generation first
+    try {
+      const result = await generatePDFOrPNG({
+        trxId,
+        invoiceId,
+        name,
+        mobile,
+        paymentMethod,
+        amount,
+        status,
+        type
       });
-    });
 
+      const headers = new Headers();
+      headers.set('Content-Type', result.contentType);
+      headers.set('Content-Disposition', `attachment; filename="${trxId}.${type}"`);
+      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      headers.set('Pragma', 'no-cache');
+      headers.set('Expires', '0');
+      headers.set('Access-Control-Allow-Origin', '*');
+      headers.set('Access-Control-Allow-Methods', 'GET');
+      headers.set('Access-Control-Allow-Headers', 'Content-Type');
+
+      return new NextResponse(result.buffer, {
+        status: 200,
+        headers
+      });
+
+    } catch (generationError) {
+      console.error('PDF/PNG generation failed:', generationError);
+      
+      // Fallback to HTML with print prompt
+      const htmlContent = generateInvoiceHTML({
+        trxId,
+        invoiceId,
+        name,
+        mobile,
+        paymentMethod,
+        amount,
+        status
+      });
+
+      const headers = new Headers();
+      headers.set('Content-Type', 'text/html; charset=utf-8');
+      headers.set('X-Fallback-Reason', 'PDF-PNG-Generation-Failed');
+      headers.set('X-Suggestion', 'Use browser print to save as PDF');
+
+      return new NextResponse(htmlContent, {
+        status: 200,
+        headers
+      });
+    }
+
+  } catch (error) {
+    console.error('Invoice generation error:', error);
+    return NextResponse.json(
+      { 
+        error: 'Internal server error', 
+        message: 'Failed to generate invoice',
+        suggestion: 'Please try again or contact support'
+      },
+      { status: 500 }
+    );
+  }
+}
+
+function validateInvoiceData(data: any): { isValid: boolean; errors: string[] } {
+  const errors: string[] = [];
+
+  if (!data.trxId || data.trxId.trim().length < 3) {
+    errors.push('Transaction ID must be at least 3 characters');
+  }
+
+  if (!data.invoiceId || data.invoiceId.trim().length < 3) {
+    errors.push('Invoice ID must be at least 3 characters');
+  }
+
+  if (!data.name || data.name.trim().length < 2) {
+    errors.push('Customer name must be at least 2 characters');
+  }
+
+  if (!data.amount || isNaN(parseFloat(data.amount)) || parseFloat(data.amount) < 0) {
+    errors.push('Amount must be a valid positive number');
+  }
+
+  if (!['approved', 'pending', 'failed'].includes(data.status)) {
+    errors.push('Status must be approved, pending, or failed');
+  }
+
+  if (!['bkash', 'nagad', 'upay'].includes(data.paymentMethod)) {
+    errors.push('Payment method must be bkash, nagad, or upay');
+  }
+
+  if (!['pdf', 'png'].includes(data.type)) {
+    errors.push('Type must be pdf or png');
+  }
+
+  return {
+    isValid: errors.length === 0,
+    errors
+  };
+}
+
+async function generatePDFOrPNG(data: InvoiceData): Promise<{ buffer: Buffer; contentType: string }> {
+  // Try multiple approaches for PDF/PNG generation
+  
+  // Approach 1: Try Puppeteer with different configurations
+  try {
+    return await generateWithPuppeteer(data);
+  } catch (puppeteerError) {
+    console.log('Puppeteer failed, trying alternative approach:', puppeteerError.message);
+  }
+
+  // Approach 2: Try with different Chrome executable paths
+  const chromePaths = [
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/snap/bin/chromium'
+  ];
+
+  for (const chromePath of chromePaths) {
+    try {
+      return await generateWithCustomChrome(data, chromePath);
+    } catch (error) {
+      console.log(`Chrome path ${chromePath} failed:`, error.message);
+      continue;
+    }
+  }
+
+  // If all approaches fail, throw error
+  throw new Error('All PDF/PNG generation methods failed');
+}
+
+async function generateWithPuppeteer(data: InvoiceData): Promise<{ buffer: Buffer; contentType: string }> {
+  const htmlContent = generateInvoiceHTML(data);
+
+  const browser = await puppeteer.launch({
+    headless: 'new',
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-accelerated-2d-canvas',
+      '--no-first-run',
+      '--no-zygote',
+      '--single-process',
+      '--disable-gpu',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-features=TranslateUI',
+      '--disable-ipc-flooding-protection'
+    ]
+  });
+
+  try {
     const page = await browser.newPage();
-
-    // Set content and wait for it to load
     await page.setContent(htmlContent, { waitUntil: 'networkidle0' });
 
-    // Generate PDF or PNG
     let buffer: Buffer;
     let contentType: string;
-    
-    if (type === 'pdf') {
+
+    if (data.type === 'pdf') {
       buffer = await page.pdf({
         format: 'A4',
         printBackground: true,
-        margin: {
-          top: '0px',
-          right: '0px',
-          bottom: '0px',
-          left: '0px'
-        },
+        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
         preferCSSPageSize: true
       });
       contentType = 'application/pdf';
     } else {
-      // PNG with high resolution (300 DPI)
       const viewport = {
-        width: 794, // A4 width in pixels at 96 DPI
-        height: 1123, // A4 height in pixels at 96 DPI
-        deviceScaleFactor: 3.125 // 300/96 for high resolution
+        width: 794,
+        height: 1123,
+        deviceScaleFactor: 3.125
       };
       
       await page.setViewport(viewport);
-      
       buffer = await page.screenshot({
         type: 'png',
         fullPage: true,
@@ -387,26 +468,49 @@ export async function GET(request: NextRequest) {
       contentType = 'image/png';
     }
 
+    return { buffer, contentType };
+  } finally {
     await browser.close();
+  }
+}
 
-    // Set appropriate headers
-    const headers = new Headers();
-    headers.set('Content-Type', contentType);
-    headers.set('Content-Disposition', `attachment; filename="${trxId}.${type}"`);
-    headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-    headers.set('Pragma', 'no-cache');
-    headers.set('Expires', '0');
+async function generateWithCustomChrome(data: InvoiceData, chromePath: string): Promise<{ buffer: Buffer; contentType: string }> {
+  const htmlContent = generateInvoiceHTML(data);
 
-    return new NextResponse(buffer, {
-      status: 200,
-      headers
-    });
+  const browser = await puppeteer.launch({
+    headless: 'new',
+    executablePath: chromePath,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu'
+    ]
+  });
 
-  } catch (error) {
-    console.error('Invoice generation error:', error);
-    return NextResponse.json(
-      { error: 'Internal server error during invoice generation' },
-      { status: 500 }
-    );
+  try {
+    const page = await browser.newPage();
+    await page.setContent(htmlContent, { waitUntil: 'networkidle0' });
+
+    let buffer: Buffer;
+    let contentType: string;
+
+    if (data.type === 'pdf') {
+      buffer = await page.pdf({
+        format: 'A4',
+        printBackground: true
+      });
+      contentType = 'application/pdf';
+    } else {
+      buffer = await page.screenshot({
+        type: 'png',
+        fullPage: true
+      });
+      contentType = 'image/png';
+    }
+
+    return { buffer, contentType };
+  } finally {
+    await browser.close();
   }
 }
